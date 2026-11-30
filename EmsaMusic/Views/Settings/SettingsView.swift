@@ -60,7 +60,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Versi")
                         Spacer()
-                        Text("1.0.0 (Build 1)")
+                        Text("4.3.0 (Build 12)")
                             .foregroundColor(.secondary)
                     }
                     HStack {

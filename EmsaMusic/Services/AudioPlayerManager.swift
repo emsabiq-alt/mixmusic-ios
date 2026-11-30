@@ -17,6 +17,9 @@ class AudioPlayerManager: ObservableObject {
     private var preloadedTrackId: String? = nil
     private var preloadedStreamUrl: URL? = nil
     private var isTransitioning: Bool = false
+    private var resolveStreamTask: Task<Void, Never>? = nil
+    private var statusObserver: NSKeyValueObservation? = nil
+    private var failedObserver: Any? = nil
     
     @Published var currentTrack: Track?
     @Published var queue: [Track] = []
@@ -99,6 +102,9 @@ class AudioPlayerManager: ObservableObject {
         self.duration = Double(track.durationSeconds ?? 0)
         self.cachedArtwork = nil
         self.isTransitioning = false
+        self.officialTrackDuration = nil
+        self.resolveStreamTask?.cancel()
+        self.resolveStreamTask = nil
         
         LibraryStorageManager.shared.addToHistory(track: track)
         
@@ -149,9 +155,12 @@ class AudioPlayerManager: ObservableObject {
         }
         
         // 2. Resolve Stream URL (with Instant Preload Cache) & Start Native AVPlayer
-        Task {
+        self.resolveStreamTask = Task {
             // Check if URL was already pre-resolved during the previous song
             if let preloadedId = self.preloadedTrackId, preloadedId == track.id, let cachedUrl = self.preloadedStreamUrl {
+                self.preloadedTrackId = nil
+                self.preloadedStreamUrl = nil
+                if Task.isCancelled { return }
                 await MainActor.run {
                     self.startNativePlayback(url: cachedUrl, track: self.currentTrack ?? track)
                 }
@@ -194,12 +203,16 @@ class AudioPlayerManager: ObservableObject {
                 }
             }
             
+            if Task.isCancelled { return }
+            
             if let streamUrl = await YouTubeMusicService.shared.resolveStreamURL(videoId: actualVideoId) {
+                if Task.isCancelled { return }
                 await MainActor.run {
                     self.startNativePlayback(url: streamUrl, track: self.currentTrack ?? track)
                 }
                 self.preloadNextTrackIfNeeded()
             } else {
+                if Task.isCancelled { return }
                 // Fallback to WebKit bridge if Google limits direct resolution
                 await MainActor.run {
                     YouTubeAudioBridge.shared.loadVideo(videoId: actualVideoId)
@@ -232,6 +245,12 @@ class AudioPlayerManager: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             endObserver = nil
         }
+        if let observer = failedObserver {
+            NotificationCenter.default.removeObserver(observer)
+            failedObserver = nil
+        }
+        statusObserver?.invalidate()
+        statusObserver = nil
         
         let asset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": [
@@ -239,15 +258,39 @@ class AudioPlayerManager: ObservableObject {
             ]
         ])
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 1.0
+        playerItem.preferredForwardBufferDuration = 2.0
+        
+        // Reset current time to 0 at the start of new native playback
+        self.currentTime = 0
+        
+        // Observer status readiness & failure
+        self.statusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                if item.status == .failed {
+                    print("[AudioPlayerManager] Item failed to play: \(String(describing: item.error))")
+                    self.isLoading = false
+                    self.isPlaying = false
+                } else if item.status == .readyToPlay {
+                    self.isLoading = false
+                    self.isTransitioning = false
+                    let dur = item.duration.seconds
+                    if !dur.isNaN && dur > 0 {
+                        if self.officialTrackDuration == nil {
+                            self.duration = dur
+                        }
+                    }
+                }
+            }
+        }
         
         if self.avPlayer == nil {
             self.avPlayer = AVPlayer(playerItem: playerItem)
             self.avPlayer?.actionAtItemEnd = .none
-            self.avPlayer?.automaticallyWaitsToMinimizeStalling = false
+            self.avPlayer?.automaticallyWaitsToMinimizeStalling = true
         } else {
             self.avPlayer?.replaceCurrentItem(with: playerItem)
-            self.avPlayer?.automaticallyWaitsToMinimizeStalling = false
+            self.avPlayer?.automaticallyWaitsToMinimizeStalling = true
         }
         
         self.avPlayer?.play()
@@ -268,8 +311,8 @@ class AudioPlayerManager: ObservableObject {
                 }
             }
             
-            // Auto-advance if we reached the end of the song (cuts off empty outro silence)
-            if self.duration > 0 && self.currentTime >= (self.duration - 0.5) && self.isPlaying && !self.isTransitioning {
+            // Auto-advance if we reached the end of the song
+            if self.duration > 3.0 && self.currentTime >= (self.duration - 0.5) && self.isPlaying && !self.isTransitioning {
                 self.isTransitioning = true
                 self.handleTrackEnded()
                 return
@@ -284,7 +327,22 @@ class AudioPlayerManager: ObservableObject {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            self?.handleTrackEnded()
+            guard let self = self, !self.isTransitioning else { return }
+            self.isTransitioning = true
+            self.handleTrackEnded()
+        }
+        
+        // Track playback failure observer
+        self.failedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] notif in
+            print("[AudioPlayerManager] AVPlayerItemFailedToPlayToEndTime: \(notif)")
+            DispatchQueue.main.async {
+                self?.isLoading = false
+                self?.isPlaying = false
+            }
         }
         
         self.updateNowPlaying(track: track, elapsed: 0, duration: self.duration, artwork: self.cachedArtwork)
@@ -350,6 +408,7 @@ class AudioPlayerManager: ObservableObject {
         
         switch repeatMode {
         case .one:
+            self.isTransitioning = false
             seek(to: 0)
             resume()
         case .all:
@@ -370,8 +429,11 @@ class AudioPlayerManager: ObservableObject {
                         self.playNext()
                     }
                 }
+            } else if !originalQueue.isEmpty, let cur = currentTrack, let idx = originalQueue.firstIndex(where: { $0.id == cur.id }), idx < originalQueue.count - 1 {
+                playNext()
             } else {
                 pause()
+                self.isTransitioning = false
             }
         }
     }
