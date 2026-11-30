@@ -381,7 +381,7 @@ class YouTubeMusicService {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 2.5
+        req.timeoutInterval = 6.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(visionAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("101", forHTTPHeaderField: "X-YouTube-Client-Name")

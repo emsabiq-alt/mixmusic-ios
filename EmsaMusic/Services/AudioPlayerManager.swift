@@ -258,7 +258,7 @@ class AudioPlayerManager: ObservableObject {
             ]
         ])
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 2.0
+        playerItem.preferredForwardBufferDuration = 5.0
         
         // Reset current time to 0 at the start of new native playback
         self.currentTime = 0
